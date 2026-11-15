@@ -820,6 +820,7 @@ pub fn resetEnvironForTest() void {
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
+    if (@import("fork_keys.zig").lookup(key)) |value| return value; // fork: keys saved by `fx login <provider> --api-key`
     if (global_environ) |m| return m.get(key);
     if (global_environ_block) |block| return getenvFromBlock(block, key);
     if (global_raw_environ) |raw| return getenvFromLibc(key) orelse getenvFromRaw(raw, key);

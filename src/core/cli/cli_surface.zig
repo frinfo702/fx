@@ -1978,6 +1978,15 @@ fn runNonInteractiveWithDeps(
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
         .login => |rest| {
+            // fork: `fx login claude|opencode-go --api-key <key>`.
+            switch (try @import("fork_login.zig").run(alloc, rest)) {
+                .not_fork => {},
+                .usage => |message| {
+                    try writeStderr(deps, message);
+                    return usage_failure;
+                },
+                .saved => |id| return if (try activateProviderSelection(alloc, cfg, deps, model_provider.parse(id).?, .provider_command, null)) .handled_success else .handled_failure,
+            }
             const login_args = parseLoginArgs(rest) catch |err| {
                 switch (err) {
                     error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
