@@ -606,6 +606,14 @@ pub fn Runtime(comptime App: type) type {
         var effort_picker_labels_buf: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
         var fast_picker_labels_buf: [3][]const u8 = undefined;
         var provider_picker_column: provider_picker_runtime.ColumnBuffer = .{};
+        /// fork: the status line names a custom connection before its model.
+        /// The status line drops a `vendor/` prefix, so this joins with a dot.
+        var fork_model_label_buf: [256]u8 = undefined;
+        fn forkModelLabel(app: *App, agent: *AppAgent, model: []const u8) []const u8 {
+            const provider = provider_runtime.providerOf(app, agent);
+            if (provider != .configured) return model;
+            return std.mem.print(&fork_model_label_buf, "{s} \u{b7} {s}", .{ provider.label(), model }) catch model;
+        }
         noinline fn footerContext(
             app: *App,
             agent: *AppAgent,
@@ -833,7 +841,7 @@ pub fn Runtime(comptime App: type) type {
                 // A launch credential still loading must not flash "run /login".
                 .has_api_key = app.auth.credentialSource() != null or
                     (if (comptime @hasDecl(@TypeOf(app.auth), "startupCredentialPending")) app.auth.startupCredentialPending() else false),
-                .model = visible_model,
+                .model = forkModelLabel(app, agent, visible_model),
                 .pending_images = agent.pending_images.items,
                 // The agent on screen's own mode.
                 .permission_mode = app_permission_runtime.Runtime(App).currentMode(app),

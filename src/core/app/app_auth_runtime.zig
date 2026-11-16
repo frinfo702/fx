@@ -1943,7 +1943,7 @@ pub fn Runtime(comptime App: type) type {
 
             const body = try app.alloc.print(
                 "Switched to {s} with {s}.",
-                .{ provider_catalog.label(target), provider_runtime.modelOf(app, agent) },
+                .{ if (target == .configured) target.label() else provider_catalog.label(target), provider_runtime.modelOf(app, agent) }, // fork: name the custom connection
             );
             defer app.alloc.free(body);
             if (comptime @hasDecl(App, "persistRuntimePreferences")) {

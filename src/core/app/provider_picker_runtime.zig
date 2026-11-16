@@ -92,6 +92,16 @@ pub fn Runtime(comptime App: type) type {
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
                         column.annotations[i] = providerAnnotation(id, is_current, app.auth.credentialSource());
                     }
+                    // fork: custom connections from settings.json, such as
+                    // the ones `fx login claude|opencode-go` writes.
+                    if (comptime @hasField(App, "provider_selection")) {
+                        for (app.provider_selection.definitions.definitions) |definition| {
+                            if (count >= max_options) break;
+                            column.labels[count] = definition.id;
+                            column.annotations[count] = if (std.mem.eql(u8, active_provider.label(), definition.id)) "current" else "";
+                            count += 1;
+                        }
+                    }
                 },
                 .method => {
                     const pending = app.input_runtime.picker.provider_picker_pending_provider.items;
@@ -291,7 +301,7 @@ pub fn Runtime(comptime App: type) type {
 
             switch (query.stage) {
                 .provider => {
-                    const provider = provider_catalog.parse(selected) orelse return false;
+                    const provider = provider_catalog.parse(selected) orelse forkConfiguredProvider(app, selected) orelse return false;
                     if (provider_picker_catalog.providerMethods(provider).len == 0) {
                         try commit(app, .{ .provider = provider });
                         return true;
@@ -479,6 +489,14 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.picker.clearProviderPickerFlow();
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// fork: the custom connection named `name`, bound to its settings.
+        fn forkConfiguredProvider(app: *App, name: []const u8) ?model_provider.ProviderId {
+            if (comptime !@hasField(App, "provider_selection")) return null;
+            const target = model_provider.parse(name) orelse return null;
+            if (target != .configured) return null;
+            return target.bind(app.provider_selection.definitions) catch null;
         }
 
         fn commit(app: *App, choice: auth_runtime.Choice) !void {
