@@ -466,6 +466,10 @@ pub const Limits = struct {
     tool_calls: usize = 128,
     identity_bytes: usize = 256,
     arguments_bytes: usize = 1024 * 1024,
+    /// A prefix the tool host adds to every tool name, such as Claude Code's
+    /// `mcp__fx__`, stripped before the call reaches fx. Null keeps names as
+    /// sent.
+    tool_name_prefix: ?[]const u8 = null,
     /// The reply's text, or a structured reply's JSON.
     content_bytes: usize = 8 * 1024 * 1024,
     /// Thinking text, signatures, and redacted data kept for replay.
@@ -704,7 +708,12 @@ const Reducer = struct {
 
     fn start_tool(self: *Reducer, block: std.json.ObjectMap) Error!Deltas {
         const source_id = try self.tool_source_id(non_null(block, "id"));
-        const name = try string(block.get("name") orelse return error.InvalidEvent);
+        const raw_name = try string(block.get("name") orelse return error.InvalidEvent);
+        const name = if (self.limits.tool_name_prefix) |prefix|
+            if (std.mem.startsWith(u8, raw_name, prefix)) raw_name[prefix.len..] else raw_name
+        else
+            raw_name;
+        if (name.len == 0) return error.InvalidEvent;
         if (name.len > @min(max_name_bytes, self.limits.identity_bytes)) return error.IdentityTooLarge;
         const structured = if (self.structured_name) |expected| std.mem.eql(u8, expected, name) else false;
         // A structured request sends only its own tool, once; a request that
@@ -1320,6 +1329,24 @@ fn expect_keys(fields: std.json.ObjectMap, expected: []const []const u8) !void {
     const keys = fields.keys();
     try std.testing.expectEqual(expected.len, keys.len);
     for (expected, keys) |key, actual| try std.testing.expectEqualStrings(key, actual);
+}
+
+test "anthropic messages strips the prefix a tool host adds to tool names" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_start,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"mcp__fx__read_file","input":{}}}
+        ,
+        test_tool_delta,
+        test_stop_0,
+        test_tool_use_stop,
+        test_message_stop,
+    });
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_tool_request(), .{ .tool_name_prefix = "mcp__fx__" }, null, &cancelled, null);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("read_file", result.completed.completion.tool_calls[0].name);
 }
 
 test "anthropic messages reads the recorded text stream in any read size" {

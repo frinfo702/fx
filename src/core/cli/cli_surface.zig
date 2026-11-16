@@ -47,6 +47,7 @@ const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
 const host = @import("../hosts/host.zig");
 const login_flow = @import("../auth/login_flow.zig");
+const fork_login = @import("fork_login.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -329,6 +330,7 @@ const LoginFlag = enum { api_key };
 const login_flag_ids = cli_flags.idTable(LoginFlag, &builtin_commands.login_options);
 
 /// `fx login [vercel|codex|grok|google] [--api-key]`, in either order.
+/// `fx login claude` is handled first by `fork_login.run`.
 fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, ApiKeyNeedsVercelOrGoogle }!LoginArgs {
     var parsed: LoginArgs = .{};
     var provider_arg: ?[]const u8 = null;
@@ -1491,6 +1493,20 @@ fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.Prov
     }
 }
 
+fn forkLoginWriteStdout(raw: ?*anyopaque, text: []const u8) anyerror!void {
+    const deps: *const RunDeps = @ptrCast(@alignCast(raw.?));
+    try writeStdout(deps.*, text);
+}
+
+fn forkLoginIo(deps: *const RunDeps) fork_login.Io {
+    return .{
+        .context = @constCast(deps),
+        .write_stdout = forkLoginWriteStdout,
+        .stdin_is_tty = std.Io.File.stdin().isTty(io_mod.getIo()) catch false,
+        .stdout_is_tty = std.Io.File.stdout().isTty(io_mod.getIo()) catch false,
+    };
+}
+
 fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_provider.ProviderId, caller: ProviderActivationCaller, err: anyerror) !void {
     debug_trace.logf("auth", "provider sign-in failed provider={t} err={s}", .{ provider, @errorName(err) });
     const failure = auth_runtime.classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
@@ -1978,21 +1994,27 @@ fn runNonInteractiveWithDeps(
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
         .login => |rest| {
-            // fork: `fx login claude|opencode-go --api-key <key>`.
-            switch (try @import("fork_login.zig").run(alloc, rest)) {
+            configureCommandTrace(alloc);
+            // fork: `fx login claude [--api-key <key>]` and
+            // `fx login opencode-go --api-key <key>`.
+            switch (try fork_login.run(alloc, rest, forkLoginIo(&deps))) {
                 .not_fork => {},
                 .usage => |message| {
                     try writeStderr(deps, message);
                     return usage_failure;
                 },
-                .saved => |id| return if (try activateProviderSelection(alloc, cfg, deps, model_provider.parse(id).?, .provider_command, null)) .handled_success else .handled_failure,
+                .failed => |message| {
+                    try writeStderr(deps, message);
+                    return .handled_failure;
+                },
+                .saved => |id| return if (try activateProviderSelection(alloc, cfg, deps, model_provider.parse(id).?, .provider_command, null, null, null)) .handled_success else .handled_failure,
             }
             const login_args = parseLoginArgs(rest) catch |err| {
                 switch (err) {
                     error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
                     error.InvalidLoginProviderArgs => {
                         try writeFlagFailure(alloc, deps, .login, rest);
-                        try writeStderr(deps, "usage: fx login [vercel|codex|grok|google] [--api-key]\n");
+                        try writeStderr(deps, "usage: fx login [vercel|codex|grok|google|claude] [--api-key]\n");
                     },
                 }
                 return usage_failure;
@@ -2056,12 +2078,24 @@ fn runNonInteractiveWithDeps(
             return .handled_success;
         },
         .logout => |rest| {
+            // fork: `fx logout claude|opencode-go`, before upstream parsing
+            // rejects the provider name.
+            if (cfg.auth_mode != .host_managed) {
+                configureCommandTrace(alloc);
+                if (try fork_login.logout(alloc, rest)) |fork| {
+                    switch (fork) {
+                        .claude => try writeStdout(deps, "fx no longer keeps a Claude API key. Claude Code's own sign-in is unchanged; `claude auth logout` ends it.\n"),
+                        .opencode_go => try writeStdout(deps, "Signed out of OpenCode Go.\n"),
+                    }
+                    return .handled_success;
+                }
+            }
             const logout_args = parseLogoutArgs(rest) catch |err| {
                 switch (err) {
                     error.DisconnectNeedsGoogle => try writeStderr(deps, "fx logout: --disconnect works only with google\n"),
                     error.InvalidLogoutArgs => {
                         try writeFlagFailure(alloc, deps, .logout, rest);
-                        try writeStderr(deps, "usage: fx logout [vercel|codex|grok|google] [--disconnect]\n");
+                        try writeStderr(deps, "usage: fx logout [vercel|codex|grok|google|claude] [--disconnect]\n");
                     },
                 }
                 return usage_failure;

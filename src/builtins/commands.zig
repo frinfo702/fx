@@ -28,10 +28,11 @@ const login_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
     .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
+    .{ .usage = "claude", .description = "Claude Pro/Max subscription or API key" },
 };
 
 pub const login_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
+    .{ .flag = "--api-key", .description = "Paste an API key instead of signing in through the browser" },
 };
 
 const google_login_options = [_]command_specs.OptionDoc{
@@ -47,6 +48,7 @@ const logout_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
     .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
+    .{ .usage = "claude", .description = "Claude API key kept by fx" },
 };
 
 pub const sessions_options = [_]command_specs.OptionDoc{
@@ -371,7 +373,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .login,
         .token = "login",
-        .usage = "login [vercel|codex|grok|google] [--api-key]",
+        .usage = "login [vercel|codex|grok|google|claude] [--api-key]",
         .summary = "Sign in to Vercel or a selected provider",
         .subcommands = &login_providers,
         .options = &login_options,
@@ -379,7 +381,7 @@ pub const top_level_specs = [_]TopLevelSpec{
     .{
         .kind = .logout,
         .token = "logout",
-        .usage = "logout [vercel|codex|grok|google] [--disconnect]",
+        .usage = "logout [vercel|codex|grok|google|claude] [--disconnect]",
         .summary = "Sign out of Vercel or a selected provider session",
         .subcommands = &logout_providers,
         .options = &google_logout_options,

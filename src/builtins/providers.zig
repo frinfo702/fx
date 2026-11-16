@@ -12,13 +12,27 @@ const google_gemini_permission_reviewer = @import("../gateway/google_gemini_perm
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const chat_completions = @import("../gateway/chat_completions.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
+const fork_claude = @import("../gateway/fork_claude.zig");
+const fork_claude_auth = @import("../core/auth/fork_claude.zig");
 
-fn configuredBundle(_: ?*anyopaque, definition: *const configured_provider.Definition) provider_set.Bundle {
+const ConfiguredContext = struct {
+    claude: fork_claude.Context = undefined,
+};
+
+var configured_context: ConfiguredContext = .{};
+
+fn configuredBundle(raw: ?*anyopaque, definition: *const configured_provider.Definition) provider_set.Bundle {
+    const context: *ConfiguredContext = @ptrCast(@alignCast(raw.?));
+    if (fork_claude_auth.isDefinition(definition)) {
+        context.claude = .{ .definition = definition };
+        return fork_claude.bundle(&context.claude);
+    }
     return chat_completions.bundle(definition);
 }
 
 pub const native = provider_set.Set{
     .configured_fn = configuredBundle,
+    .configured_context = &configured_context,
     .gateway = gateway.provider_bundle,
     .codex = .{
         .capabilities = openai_codex.bundle_capabilities,

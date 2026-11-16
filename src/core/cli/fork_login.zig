@@ -1,16 +1,20 @@
-//! Fork-only: `fx login claude --api-key <key>` and
-//! `fx login opencode-go --api-key <key>`.
+//! Fork-only: `fx login claude` (Claude Pro/Max subscription through Claude
+//! Code, or an API key) and `fx login opencode-go --api-key <key>`.
 //!
 //! Each provider is an ordinary custom connection. Signing in saves the key
-//! with `fork_keys` and writes the connection and a first model into
+//! with `fork_keys`, or for a Claude subscription checks Claude Code's own
+//! sign-in, and writes the connection and a first model into
 //! `~/.fx/settings.json`; the caller then selects it like `fx provider <name>`.
 //! Everything after that, including `/model`, is upstream's custom connection
 //! code, so this file is the only place that knows these providers.
 const std = @import("std");
+const fork_claude = @import("../auth/fork_claude.zig");
 const io_mod = @import("../shared/io.zig");
 const fork_keys = @import("../shared/fork_keys.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const configured_provider = @import("../config/configured_provider.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+
 const Allocator = std.mem.Allocator;
 
 const Provider = struct {
@@ -18,9 +22,11 @@ const Provider = struct {
     key_env: []const u8,
     /// Selected on the first sign-in. `/model` lists the rest.
     first_model: []const u8,
-    /// The connection as `providers.<id>` in settings.json.
-    definition: []const u8,
-    /// Shown when `--api-key` is missing.
+    /// The connection as `providers.<id>` in settings.json for an API key.
+    api_key_definition: []const u8,
+    /// The same connection for a subscription used through Claude Code.
+    subscription_definition: ?[]const u8 = null,
+    /// Shown when `--api-key` is missing and there is no other way in.
     key_hint: []const u8,
     /// A public model list with each model's limits and effort levels, read
     /// at sign-in to fill `model_metadata`. Null: `model_defaults` covers
@@ -33,7 +39,7 @@ const providers = [_]Provider{
         .id = "opencode-go",
         .key_env = fork_keys.prefix ++ "OPENCODE_GO_API_KEY",
         .first_model = "glm-5.3",
-        .definition =
+        .api_key_definition =
         \\{"protocol":"openai-chat-completions","base_url":"https://opencode.ai/inference/go/openai/v1","auth":{"type":"bearer","env":"FX_FORK_OPENCODE_GO_API_KEY"},"headers":{"x-opencode-session":{"env":"FX_FORK_OPENCODE_SESSION"}},"fetch_models":true,"model_defaults":{"context_window":256000,"supports_tool_use":true}}
         ,
         .key_hint = "fx login opencode-go: pass your OpenCode Go key: fx login opencode-go --api-key <key>\n",
@@ -41,13 +47,19 @@ const providers = [_]Provider{
     },
     .{
         .id = "claude",
-        .key_env = fork_keys.prefix ++ "CLAUDE_API_KEY",
+        .key_env = fork_claude.api_key_env,
         .first_model = "claude-sonnet-5-5",
         // The Claude API takes its key in `x-api-key`, not Authorization.
-        .definition =
+        .api_key_definition =
         \\{"protocol":"anthropic-messages","base_url":"https://api.anthropic.com/v1","auth":{"type":"none"},"headers":{"x-api-key":{"env":"FX_FORK_CLAUDE_API_KEY"}},"fetch_models":true,"model_defaults":{"context_window":200000,"max_output_tokens":32000,"supports_tool_use":true,"supports_vision":true}}
         ,
-        .key_hint = "fx login claude: Anthropic allows Claude subscription sign-in only in its own apps, so fx signs in with a Claude Console API key (https://console.anthropic.com/settings/keys):\n  fx login claude --api-key <key>\n",
+        // No credential of its own: requests go through the user's Claude
+        // Code, which signs in itself. fx sends nothing to base_url, and the
+        // model list is fixed because only Claude Code could ask for one.
+        .subscription_definition =
+        \\{"protocol":"anthropic-messages","base_url":"https://api.anthropic.com/v1","auth":{"type":"none"},"fetch_models":false,"model_defaults":{"context_window":200000,"max_output_tokens":32000,"supports_tool_use":true,"supports_vision":true},"model_metadata":{"claude-fable-5-2":{},"claude-opus-5-5":{},"claude-sonnet-5-5":{},"claude-haiku-5-5":{},"claude-opus-4-6":{},"claude-sonnet-4-6":{},"claude-haiku-4-5":{}}}
+        ,
+        .key_hint = "fx login claude: a Claude subscription is used through Claude Code; sign it in with `claude auth login` in a terminal, or use an API key:\n  fx login claude --api-key <key>\n",
     },
 };
 
@@ -56,44 +68,122 @@ pub const Outcome = union(enum) {
     not_fork,
     /// What to print to stderr before exiting as a usage error.
     usage: []const u8,
-    /// The key and connection are saved; select this provider id.
+    /// What to print to stderr before exiting as a failure.
+    failed: []const u8,
+    /// The key or sign-in and connection are saved; select this provider id.
     saved: []const u8,
 };
 
-const Parsed = union(enum) { usage: []const u8, key: struct { provider: *const Provider, key: []const u8 } };
+pub const LogoutOutcome = enum { claude, opencode_go };
+
+/// The terminal the subscription sign-in talks to.
+pub const Io = struct {
+    context: ?*anyopaque = null,
+    write_stdout: *const fn (?*anyopaque, []const u8) anyerror!void = unavailableWrite,
+    stdin_is_tty: bool = false,
+    stdout_is_tty: bool = false,
+};
+
+fn unavailableWrite(_: ?*anyopaque, _: []const u8) anyerror!void {
+    return error.ClaudeLoginIoUnavailable;
+}
+
+const Parsed = union(enum) {
+    usage: []const u8,
+    api_key: struct { provider: *const Provider, key: []const u8 },
+    subscription: *const Provider,
+};
 
 fn parse(rest: []const [:0]const u8) ?Parsed {
     if (rest.len == 0) return null;
     const provider = for (&providers) |*candidate| {
         if (std.mem.eql(u8, rest[0], candidate.id)) break candidate;
     } else return null;
+
     const flag = "--api-key";
-    const key: []const u8 = if (rest.len == 3 and std.mem.eql(u8, rest[1], flag))
-        rest[2]
-    else if (rest.len == 2 and std.mem.startsWith(u8, rest[1], flag ++ "="))
-        rest[1][flag.len + 1 ..]
-    else
-        return .{ .usage = provider.key_hint };
-    return .{ .key = .{ .provider = provider, .key = key } };
+    if (rest.len == 3 and std.mem.eql(u8, rest[1], flag)) {
+        return .{ .api_key = .{ .provider = provider, .key = rest[2] } };
+    }
+    if (rest.len == 2 and std.mem.startsWith(u8, rest[1], flag ++ "=")) {
+        return .{ .api_key = .{ .provider = provider, .key = rest[1][flag.len + 1 ..] } };
+    }
+    if (rest.len == 1 and provider.subscription_definition != null) return .{ .subscription = provider };
+    return .{ .usage = provider.key_hint };
 }
 
 /// Handles `fx login`'s arguments when they name a fork provider.
-pub fn run(alloc: Allocator, rest: []const [:0]const u8) !Outcome {
+pub fn run(alloc: Allocator, rest: []const [:0]const u8, io: Io) !Outcome {
     const parsed = parse(rest) orelse return .not_fork;
     const login = switch (parsed) {
         .usage => |text| return .{ .usage = text },
-        .key => |login| login,
+        .subscription => |provider| return runSubscription(alloc, provider, io),
+        .api_key => |value| value,
     };
-    fork_keys.save(alloc, login.provider.key_env, login.key) catch |err| switch (err) {
-        error.InvalidKey => return .{ .usage = "fx login: the API key is empty, too long, or has spaces or control characters\n" },
-        else => return err,
-    };
+    if (fork_keys.save(alloc, login.provider.key_env, login.key)) |_| {} else |err| {
+        if (err == error.InvalidKey) return .{ .usage = "fx login: the API key is empty, too long, or has spaces or control characters\n" };
+        return err;
+    }
+    if (std.mem.eql(u8, login.provider.id, "claude")) fork_claude.forgetLegacySignIn(alloc);
     // Without the list the connection still works; its models then have no
     // effort levels and share `model_defaults`.
     const catalog: ?[]u8 = if (login.provider.catalog_url) |url| fetchCatalog(alloc, url) catch null else null;
     defer if (catalog) |text| alloc.free(text);
-    try writeSettings(alloc, login.provider, catalog);
+    try writeSettings(alloc, login.provider, catalog, login.provider.api_key_definition);
     return .{ .saved = login.provider.id };
+}
+
+/// Checks that Claude Code is signed in, running `claude auth login` first in
+/// a terminal when it is not, then writes the connection.
+fn runSubscription(alloc: Allocator, provider: *const Provider, io: Io) !Outcome {
+    var current = try fork_claude.status(alloc);
+    defer current.deinit(alloc);
+    switch (current) {
+        .not_installed => return .{ .failed = "fx login claude: Claude Code is not installed, or `claude` is not on PATH. Install it from https://claude.com/claude-code, or use an API key:\n  fx login claude --api-key <key>\n" },
+        .signed_out => {
+            if (!io.stdin_is_tty or !io.stdout_is_tty) return .{ .usage = provider.key_hint };
+            try io.write_stdout(io.context, "Claude Code is not signed in. Starting `claude auth login`...\n");
+            const signed_in = fork_claude.runLogin() catch |err| {
+                debug_trace.logf("auth", "Claude Code login failed err={s}", .{@errorName(err)});
+                return .{ .failed = "fx login claude: `claude auth login` could not start\n" };
+            };
+            if (!signed_in) return .{ .failed = "fx login claude: Claude Code did not sign in; run fx login claude again\n" };
+            current.deinit(alloc);
+            current = try fork_claude.status(alloc);
+            if (current != .signed_in) return .{ .failed = "fx login claude: Claude Code still reports no sign-in; run `claude auth status` to check\n" };
+        },
+        .signed_in => {},
+    }
+    const method = current.signed_in.method;
+    const message = if (current.signed_in.plan) |plan|
+        try std.fmt.allocPrint(alloc, "Using Claude Code's sign-in ({s}, {s} plan).\n", .{ method, plan })
+    else
+        try std.fmt.allocPrint(alloc, "Using Claude Code's sign-in ({s}).\n", .{method});
+    defer alloc.free(message);
+    io.write_stdout(io.context, message) catch {};
+
+    fork_claude.forgetLegacySignIn(alloc);
+    try writeSettings(alloc, provider, null, provider.subscription_definition.?);
+    return .{ .saved = provider.id };
+}
+
+/// Handles `fx logout claude` and `fx logout opencode-go`. Null leaves the
+/// arguments to upstream. Claude Code's own sign-in stays; `claude auth
+/// logout` ends it.
+pub fn logout(alloc: Allocator, rest: []const [:0]const u8) !?LogoutOutcome {
+    if (rest.len != 1) return null;
+    if (std.mem.eql(u8, rest[0], "claude")) {
+        try fork_claude.logoutApiKey(alloc);
+        fork_claude.forgetLegacySignIn(alloc);
+        return .claude;
+    }
+    if (std.mem.eql(u8, rest[0], "opencode-go")) {
+        fork_keys.remove(alloc, providers[0].key_env) catch |err| switch (err) {
+            error.HomeNotSet => {},
+            else => return err,
+        };
+        return .opencode_go;
+    }
+    return null;
 }
 
 // ponytail: no deadline of its own, so a stalled server stalls `fx login`
@@ -167,7 +257,7 @@ fn validEffortName(name: []const u8) bool {
     return true;
 }
 
-fn writeSettings(alloc: Allocator, provider: *const Provider, catalog: ?[]const u8) !void {
+fn writeSettings(alloc: Allocator, provider: *const Provider, catalog: ?[]const u8, definition_text: []const u8) !void {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     const path = try profile_paths.settingsPath(alloc, home);
     defer alloc.free(path);
@@ -180,14 +270,20 @@ fn writeSettings(alloc: Allocator, provider: *const Provider, catalog: ?[]const 
         break :blk try io_mod.readFileToEnd(alloc, &file, 4 * 1024 * 1024);
     };
     defer if (old) |text| alloc.free(text);
-    const text = try mergeSettings(alloc, old orelse "{}", provider, catalog);
+    const text = try mergeSettings(alloc, old orelse "{}", provider, catalog, definition_text);
     defer alloc.free(text);
     try io_mod.writeFileAtomic(alloc, path, text);
 }
 
 /// `settings` with the provider's connection, and its first model unless one
 /// is already chosen. Caller owns the result.
-fn mergeSettings(alloc: Allocator, settings: []const u8, provider: *const Provider, catalog: ?[]const u8) ![]u8 {
+fn mergeSettings(
+    alloc: Allocator,
+    settings: []const u8,
+    provider: *const Provider,
+    catalog: ?[]const u8,
+    definition_text: []const u8,
+) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -195,7 +291,7 @@ fn mergeSettings(alloc: Allocator, settings: []const u8, provider: *const Provid
     if (root != .object) return error.InvalidSettingsShape;
 
     const connections = try childObject(arena, &root.object, "providers");
-    var definition = try std.json.parseFromSliceLeaky(std.json.Value, arena, provider.definition, .{});
+    var definition = try std.json.parseFromSliceLeaky(std.json.Value, arena, definition_text, .{});
     if (catalog) |text| {
         const metadata = try catalogMetadata(arena, text);
         if (metadata.count() > 0) try definition.object.put(arena, "model_metadata", .{ .object = metadata });
@@ -224,32 +320,75 @@ test "fork login leaves upstream providers to upstream" {
     try std.testing.expect(parse(&.{ "vercel", "--api-key" }) == null);
 }
 
-test "fork login reads the key in both spellings and asks for a missing one" {
-    try std.testing.expectEqualStrings("k1", parse(&.{ "opencode-go", "--api-key", "k1" }).?.key.key);
-    try std.testing.expectEqualStrings("k2", parse(&.{ "claude", "--api-key=k2" }).?.key.key);
-    try std.testing.expect(parse(&.{"claude"}).? == .usage);
-    try std.testing.expect(parse(&.{ "opencode-go", "--api-key" }).? == .usage);
+test "fork login reads the key in both spellings and offers Claude subscription login" {
+    try std.testing.expectEqualStrings("k1", parse(&.{ "opencode-go", "--api-key", "k1" }).?.api_key.key);
+    try std.testing.expectEqualStrings("k2", parse(&.{ "claude", "--api-key=k2" }).?.api_key.key);
+    switch (parse(&.{"claude"}).?) {
+        .subscription => {},
+        else => return error.ExpectedSubscription,
+    }
+    switch (parse(&.{"opencode-go"}).?) {
+        .usage => {},
+        else => return error.ExpectedUsage,
+    }
+    switch (parse(&.{ "opencode-go", "--api-key" }).?) {
+        .usage => {},
+        else => return error.ExpectedUsage,
+    }
 }
 
 test "fork login connections are valid custom connections" {
     const alloc = std.testing.allocator;
     for (&providers) |*provider| {
-        const text = try mergeSettings(alloc, "{\"provider\":\"gateway\",\"models\":{\"gateway\":\"m\"}}", provider, null);
-        defer alloc.free(text);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
-        defer parsed.deinit();
-        try std.testing.expectEqualStrings("m", parsed.value.object.get("models").?.object.get("gateway").?.string);
-        try std.testing.expectEqualStrings(provider.first_model, parsed.value.object.get("models").?.object.get(provider.id).?.string);
-        var registry = try configured_provider.Registry.parse(alloc, parsed.value.object.get("providers").?);
-        defer registry.deinit(alloc);
-        try std.testing.expect(registry.get(provider.id) != null);
-        try std.testing.expect(std.mem.find(u8, provider.definition, provider.key_env) != null);
+        {
+            const text = try mergeSettings(alloc, "{\"provider\":\"gateway\",\"models\":{\"gateway\":\"m\"}}", provider, null, provider.api_key_definition);
+            defer alloc.free(text);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("m", parsed.value.object.get("models").?.object.get("gateway").?.string);
+            try std.testing.expectEqualStrings(provider.first_model, parsed.value.object.get("models").?.object.get(provider.id).?.string);
+            var registry = try configured_provider.Registry.parse(alloc, parsed.value.object.get("providers").?);
+            defer registry.deinit(alloc);
+            try std.testing.expect(registry.get(provider.id) != null);
+        }
+        if (provider.subscription_definition) |definition_text| {
+            const text = try mergeSettings(alloc, "{}", provider, null, definition_text);
+            defer alloc.free(text);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+            defer parsed.deinit();
+            var registry = try configured_provider.Registry.parse(alloc, parsed.value.object.get("providers").?);
+            defer registry.deinit(alloc);
+            try std.testing.expect(registry.get(provider.id) != null);
+        }
+        try std.testing.expect(std.mem.find(u8, provider.api_key_definition, provider.key_env) != null);
     }
+}
+
+test "the Claude subscription connection goes through Claude Code" {
+    const alloc = std.testing.allocator;
+    const text = try mergeSettings(alloc, "{}", &providers[1], null, providers[1].subscription_definition.?);
+    defer alloc.free(text);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer parsed.deinit();
+    var registry = try configured_provider.Registry.parse(alloc, parsed.value.object.get("providers").?);
+    defer registry.deinit(alloc);
+    const definition = registry.get("claude").?;
+    try std.testing.expect(fork_claude.usesClaudeCode(definition));
+    try std.testing.expect(!definition.fetch_models);
+    try std.testing.expect(definition.model("claude-opus-5-5") != null);
+
+    const key_text = try mergeSettings(alloc, "{}", &providers[1], null, providers[1].api_key_definition);
+    defer alloc.free(key_text);
+    var key_parsed = try std.json.parseFromSlice(std.json.Value, alloc, key_text, .{});
+    defer key_parsed.deinit();
+    var key_registry = try configured_provider.Registry.parse(alloc, key_parsed.value.object.get("providers").?);
+    defer key_registry.deinit(alloc);
+    try std.testing.expect(!fork_claude.usesClaudeCode(key_registry.get("claude").?));
 }
 
 test "fork login keeps a model that is already chosen" {
     const alloc = std.testing.allocator;
-    const text = try mergeSettings(alloc, "{\"models\":{\"claude\":\"claude-fable-5-2\"}}", &providers[1], null);
+    const text = try mergeSettings(alloc, "{\"models\":{\"claude\":\"claude-fable-5-2\"}}", &providers[1], null, providers[1].api_key_definition);
     defer alloc.free(text);
     try std.testing.expect(std.mem.find(u8, text, "claude-fable-5-2") != null);
     try std.testing.expect(std.mem.find(u8, text, providers[1].first_model) == null);
@@ -263,7 +402,7 @@ test "fork login turns a model list into effort levels fx accepts" {
         \\{"id":"b","limit":{"context":256000},"modalities":{"input":["text"]},"capabilities":{"reasoning":{"supported":true}}},
         \\{"id":"bad\nid"},{"name":"no id"},7]}
     ;
-    const text = try mergeSettings(alloc, "{}", &providers[0], catalog);
+    const text = try mergeSettings(alloc, "{}", &providers[0], catalog, providers[0].api_key_definition);
     defer alloc.free(text);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
     defer parsed.deinit();
@@ -281,7 +420,7 @@ test "fork login turns a model list into effort levels fx accepts" {
     try std.testing.expectEqual(@as(?bool, false), b.supports_vision);
     try std.testing.expectEqual(@as(usize, 0), b.reasoning_efforts.?.len);
     // An unreadable list leaves the connection as it is without one.
-    const plain = try mergeSettings(alloc, "{}", &providers[0], "not json");
+    const plain = try mergeSettings(alloc, "{}", &providers[0], "not json", providers[0].api_key_definition);
     defer alloc.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "model_metadata") == null);
 }

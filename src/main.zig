@@ -6194,6 +6194,11 @@ test {
     _ = @import("gateway/google_gemini.zig");
     _ = @import("gateway/google_gemini_models.zig");
     _ = @import("gateway/google_gemini_permission_reviewer.zig");
+    _ = @import("gateway/fork_claude.zig");
+    _ = @import("gateway/fork_claude_code.zig");
+    _ = @import("core/auth/fork_claude.zig");
+    _ = @import("core/cli/fork_login.zig");
+    _ = @import("core/shared/fork_keys.zig");
     _ = credentials;
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/dpop.zig");

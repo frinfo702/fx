@@ -103,6 +103,55 @@ pub fn save(alloc: std.mem.Allocator, name: []const u8, value: []const u8) !void
     state.store(ready, .release);
 }
 
+/// Removes `name` from the saved keys. A name that is not there is not an
+/// error. The file is left uncreated when it does not exist yet.
+pub fn remove(alloc: std.mem.Allocator, name: []const u8) !void {
+    if (!std.mem.startsWith(u8, name, prefix)) return;
+    if (builtin.is_test) return;
+    const home = io.homeDir() orelse return error.HomeNotSet;
+    const path = try profile_paths.rootPath(alloc, home, &.{file_name});
+    defer alloc.free(path);
+    const zio = io.getIo();
+    _ = lookup(prefix); // Load first, so the write below is the only later change.
+
+    var old_buf: [max_file_bytes]u8 = undefined;
+    const old: ?[]const u8 = std.Io.Dir.cwd().readFile(zio, path, &old_buf) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (old == null) {
+        removeFromMemory(alloc, name);
+        return;
+    }
+    const text = try without(alloc, old.?, name);
+    defer alloc.free(text);
+    try io.writeFileAtomic(alloc, path, text);
+    @memcpy(bytes[0..text.len], text);
+    len = text.len;
+    state.store(ready, .release);
+}
+
+/// `old` without `name`'s line. Caller owns the result.
+fn without(alloc: std.mem.Allocator, old: []const u8, name: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, old, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (line.len > name.len and line[name.len] == '=' and std.mem.startsWith(u8, line, name)) continue;
+        try out.appendSlice(alloc, line);
+        try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn removeFromMemory(alloc: std.mem.Allocator, name: []const u8) void {
+    const text = without(alloc, bytes[0..len], name) catch return;
+    defer alloc.free(text);
+    @memcpy(bytes[0..text.len], text);
+    len = text.len;
+}
+
 /// `old` without `name`'s line, then `name=value`. Caller owns the result.
 fn replace(alloc: std.mem.Allocator, old: []const u8, name: []const u8, value: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -133,4 +182,16 @@ test "fork keys replace one name and keep the others" {
     try std.testing.expectEqualStrings("three=3", find(third, "FX_FORK_A").?);
     try std.testing.expectEqualStrings("two", find(third, "FX_FORK_AB").?);
     try std.testing.expect(find(third, "FX_FORK_ABC") == null);
+}
+
+test "fork keys remove one name and keep the others" {
+    const alloc = std.testing.allocator;
+    const first = try replace(alloc, "", "FX_FORK_A", "one");
+    defer alloc.free(first);
+    const second = try replace(alloc, first, "FX_FORK_AB", "two");
+    defer alloc.free(second);
+
+    const removed = try without(alloc, second, "FX_FORK_A");
+    defer alloc.free(removed);
+    try std.testing.expectEqualStrings("FX_FORK_AB=two\n", removed);
 }
